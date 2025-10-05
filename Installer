@@ -1,0 +1,964 @@
+bash -eux <<'INSTALL'
+# === ASL Dashboard Installer ==============================================
+# Tested on Debian/Ubuntu (apt). Run as root.
+
+DOCROOT="/var/www/html"
+VER="2025.10.04-install-v1"
+need_apt_pkg() { dpkg -s "$1" >/dev/null 2>&1 || apt-get install -y "$1"; }
+
+# --- 0) Pre-flight ---------------------------------------------------------
+if ! command -v apt-get >/dev/null 2>&1; then
+  echo "This installer expects apt-get (Debian/Ubuntu/Raspbian). Proceeding anyway..."
+fi
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y || true
+
+# --- 1) Packages -----------------------------------------------------------
+need_apt_pkg apache2
+need_apt_pkg php
+need_apt_pkg libapache2-mod-php
+need_apt_pkg php-cli
+need_apt_pkg jq
+need_apt_pkg curl
+need_apt_pkg dnsutils || true
+need_apt_pkg lm-sensors || true
+need_apt_pkg openssl
+# SSL helpers (optional, used if you choose Let's Encrypt in prompt)
+need_apt_pkg certbot || true
+need_apt_pkg python3-certbot-apache || true
+
+a2enmod ssl headers rewrite >/dev/null 2>&1 || true
+systemctl enable apache2 >/dev/null 2>&1 || true
+
+# --- 2) Backups ------------------------------------------------------------
+mkdir -p /root/asl-dash-backups
+ts=$(date +%s)
+for f in common.php index.php tones.php connections.php core.php about.php admin.php config.json; do
+  [ -f "$DOCROOT/$f" ] && cp -f "$DOCROOT/$f" "/root/asl-dash-backups/${f}.bak.$ts" || true
+done
+
+# --- 3) Config seed (if missing) ------------------------------------------
+if [ ! -f "$DOCROOT/config.json" ]; then
+  cat >"$DOCROOT/config.json" <<'JSON'
+{
+  "site_link": "https://efsc.co.uk",
+  "control": { "enabled": true, "secret": "" },
+  "station": {
+    "node": "",
+    "callsign": "NODE",
+    "location": "",
+    "band": "",
+    "rxfreq": "",
+    "txfreq": "",
+    "ctcss": "",
+    "keeper": "",
+    "assistant": "",
+    "radio_make": "",
+    "radio_model": "",
+    "hardware_make": "",
+    "hardware_model": ""
+  },
+  "networks": []
+}
+JSON
+fi
+
+# --- 4) Deploy latest dashboard files -------------------------------------
+cat >"$DOCROOT/common.php" <<'PHP'
+<?php
+function sh($cmd){ $o=@shell_exec($cmd.' 2>/dev/null'); return $o?trim($o):''; }
+function cfg(){ $p=__DIR__.'/config.json'; $j=@file_get_contents($p); $d=json_decode($j?:'{}',true); return is_array($d)?$d:[]; }
+function astbin(){ foreach (['/usr/sbin/asterisk','/usr/bin/asterisk','/sbin/asterisk','/bin/asterisk','asterisk'] as $p){ $ok=trim(@shell_exec("command -v $p 2>/dev/null")) ?: (is_file($p)?$p:''); if($ok!=='') return $ok; } return 'asterisk'; }
+$__AST = astbin();
+function ast($cmd){ global $__AST; $out = sh('sudo -n -u asterisk '.$__AST.' -rx '.escapeshellarg($cmd)); if($out==='') $out = sh($__AST.' -rx '.escapeshellarg($cmd)); return $out; }
+
+/* --- config -> vars --- */
+$c = cfg(); $s=$c['station']??[];
+$NODE = $s['node']??($c['node']??'00000');
+$CALL = $s['callsign']??($c['callsign']??'NODE');
+$LOC  = $s['location']??($c['location']??'');
+$BAND = $s['band']??($c['band']??'');
+$RX   = $s['rxfreq']??($c['rxfreq']??'');
+$TX   = $s['txfreq']??($c['txfreq']??'');
+$CT   = $s['ctcss']??($c['ctcss']??'');
+$KEEP = $s['keeper']??($c['keeper']??'');
+$ASSI = $s['assistant']??($c['assistant']??'');
+
+/* Radio & Node hardware */
+$RAD_MAKE = $s['radio_make']??($c['radio_make']??'');
+$RAD      = $s['radio_model']??($c['radio_model']??'');
+$MAKE     = $s['hardware_make']??($c['hardware_make']??'');
+$MODL     = $s['hardware_model']??($c['hardware_model']??'');
+
+$SITE = $c['site_link']??'#';
+
+$CTL  = $c['control']??['enabled'=>true,'secret'=>''];
+$CTL_ON = !empty($CTL['enabled']); $KEY = isset($CTL['secret'])?strval($CTL['secret']):'';
+$NETS = $c['networks']??[];
+
+/* --- link-state helpers --- */
+function ids_from_lstats($txt,$self){
+  $set=[]; foreach(preg_split('/\R/',$txt) as $ln){ if(preg_match('/T?(\d{3,9})/',$ln,$m)){ $id=$m[1]; if($id!==$self) $set[$id]=1; } } return array_values(array_keys($set));
+}
+function ids_from_links($txt,$self){
+  $set=[]; foreach(preg_split('/\R/',$txt) as $ln){ if(preg_match_all('/\b(\d{3,9})\b/',$ln,$m)){ foreach($m[1] as $id){ if($id!==$self) $set[$id]=1; } } } return array_values(array_keys($set));
+}
+function connected_ids($node){ $a=ids_from_lstats(ast("rpt lstats $node"),$node); $b=ids_from_links(ast("rpt links $node"),$node); return array_values(array_unique(array_merge($a,$b))); }
+function is_connected($node,$id){ return in_array((string)$id, array_map('strval', connected_ids($node)), true); }
+function disconnect_all($node){ ast("rpt cmd $node ilink 6"); usleep(800000); }
+function choose_network_label($node,$nets){
+  $map=[]; foreach(($nets??[]) as $grp){ $g=$grp['group']??'Network'; foreach(($grp['items']??[]) as $it){ if(!empty($it['id'])) $map[strval($it['id'])]=[$g,$it['name']??$g]; } }
+  $pref=connected_ids($node);
+  if(!empty($pref)){ $id=$pref[0]; return isset($map[$id])?($map[$id][0].' / '.$map[$id][1].' — '.$id):$id; }
+  return 'None';
+}
+
+/* --- stats helpers --- */
+function _last_int_on_line($line){ if(preg_match_all('/\d+/', $line, $mm)) return (int)end($mm[0]); return null; }
+function rpt_stats_parsed($node){
+  $raw = ast("rpt stats $node");
+  $out = ["rx_keyups"=>null,"tx_keyups"=>null,"keyups"=>null];
+  foreach (preg_split("/\R/", $raw) as $ln){
+    $lc = strtolower($ln);
+    if ($out["rx_keyups"]===null && strpos($lc,'rx')!==false && preg_match('/key|ptt/', $lc)){ $n=_last_int_on_line($ln); if($n!==null){ $out["rx_keyups"]=$n; continue; } }
+    if ($out["tx_keyups"]===null && strpos($lc,'tx')!==false && preg_match('/key|ptt/', $lc)){ $n=_last_int_on_line($ln); if($n!==null){ $out["tx_keyups"]=$n; continue; } }
+    if ($out["keyups"]===null && preg_match('/key\s*ups?|keyup/i', $lc) && strpos($lc,'rx')===false && strpos($lc,'tx')===false){ $n=_last_int_on_line($ln); if($n!==null){ $out["keyups"]=$n; continue; } }
+    if ($out["keyups"]===null && preg_match('/total/', $lc)){ $n=_last_int_on_line($ln); if($n!==null){ $out["keyups"]=$n; continue; } }
+  }
+  if ($out["keyups"]===null && is_int($out["rx_keyups"]) && is_int($out["tx_keyups"])) { $out["keyups"] = $out["rx_keyups"] + $out["tx_keyups"]; }
+  return $out;
+}
+function ast_uptime_line(){ $u = ast("core show uptime"); if(preg_match('/System uptime:\s*(.+)/i',$u,$m)) return trim($m[1]); return ''; }
+
+/* --- last DTMF time (logs) --- */
+function human_ago($ts){ $d=time()-$ts; if($d<0)$d=0; if($d<90)return $d.'s ago'; if($d<5400)return floor($d/60).'m ago'; if($d<172800)return floor($d/3600).'h ago'; return floor($d/86400).'d ago'; }
+function last_dtmf_info(){
+  $line = sh('LANG=C grep -i -h -E "dtmf" /var/log/asterisk/messages /var/log/asterisk/full 2>/dev/null | tail -n 1');
+  if ($line==='') return [null,null,null];
+  $year=date('Y'); $ts=null;
+  if (preg_match('/^\s*([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}:\d{2}:\d{2})/', $line, $m)) { $ts=strtotime("{$m[1]} {$m[2]} $year {$m[3]}"); }
+  elseif (preg_match('/\[\s*([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s*\]/', $line, $m)) { $ts=strtotime($m[1]." $year"); }
+  elseif (preg_match('/(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/', $line, $m)) { $ts=strtotime($m[1]); }
+  $ago = $ts? human_ago($ts) : null; return [$ts,$ago,$line];
+}
+
+/* --- CPU temperature --- */
+function cpu_temp_c(){
+  $vc = sh('command -v vcgencmd >/dev/null 2>&1 && vcgencmd measure_temp');
+  if ($vc && preg_match('/temp=([\d.]+)/',$vc,$m)) return (float)$m[1];
+  $zones = glob('/sys/class/thermal/thermal_zone*/temp');
+  if ($zones){ $vals=[]; foreach($zones as $z){ $v=@file_get_contents($z); if($v!==false && trim($v)!==''){ $n=floatval(trim($v)); if($n>0){ $vals[] = ($n>200)? $n/1000.0 : $n; } } } if(!empty($vals)) return round(max($vals),1); }
+  $s = sh('sensors 2>/dev/null | awk "/[0-9]+\\.[0-9]+°C/ {print \\$0; exit}"');
+  if ($s && preg_match('/([+-]?\d+(?:\.\d+)?)\s*°C/',$s,$m)) return (float)$m[1];
+  return null;
+}
+function cpu_temp_text(){ $c=cpu_temp_c(); return $c===null?'—':number_format($c,1).'°C'; }
+
+/* --- system info (host) --- */
+$uptime = sh('uptime -p');
+$load   = trim(sh("uptime | awk -F'load average:' '{print \$2}'"));
+$memory = sh("free -m | awk '/Mem:/ {print \$3\"/\"\$2\" MB\"}'");
+$disk   = sh("df -h / | awk 'NR==2 {print \$3\"/\"\$2}'");
+$os = sh("awk -F= '/^PRETTY_NAME=/{print \$2}' /etc/os-release | tr -d '\"'"); if($os==='') $os=sh('lsb_release -ds 2>/dev/null | tr -d "\""');
+$kern = sh('uname -r'); $arch=sh('uname -m');
+
+$vend = @file_get_contents('/sys/devices/virtual/dmi/id/sys_vendor')?:''; $prod=@file_get_contents('/sys/devices/virtual/dmi/id/product_name')?:''; $pim=@file_get_contents('/proc/device-tree/model')?:'';
+if($MAKE==='') $MAKE = trim($vend);
+if($MODL==='') $MODL = trim($prod);
+if($MAKE==='' && $pim!==''){ $MAKE='Raspberry Pi'; $MODL=trim(str_replace('Raspberry Pi','',$pim)); }
+$cpu = sh("awk -F': ' '/model name|Hardware|cpu model/{print \$2; exit}' /proc/cpuinfo");
+
+/* --- layout (blue top bar + dark forms) --- */
+function render_header($title,$active='home',$refresh=null){
+  global $CALL,$NODE,$SITE,$LOC;
+  header('Content-Type: text/html; charset=utf-8'); header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0'); header('Pragma: no-cache');
+  echo "<!doctype html><html><head><meta charset='utf-8'><title>".htmlspecialchars($title)."</title>";
+  echo "<meta name='viewport' content='width=device-width, initial-scale=1'>"; if($refresh){ echo "<meta http-equiv='refresh' content='".intval($refresh)."'>"; }
+  echo '<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">';
+  echo '<link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css" rel="stylesheet">';
+  echo '<style>
+  :root{ --bg:#000; --card:#111; --line:#00ff5b; --bar:#0d6efd; }
+  html,body{ background:var(--bg); color:#fff !important; }
+  a{ color:#fff !important; text-decoration:underline; }
+  .topbar{ background:var(--bar); color:#fff; border-bottom:2px solid var(--line); }
+  .card{ background:var(--card); border:2px solid var(--line); border-radius:1rem; overflow:visible; }
+  .card, .card *{ color:#fff !important; }
+  .card-header{ background:#0e0e0e; border-bottom:2px solid var(--line); font-weight:700; border-top-left-radius:1rem; border-top-right-radius:1rem; }
+  .icon, .bi{ color:var(--line) !important; }
+  .btn-ghost{ border:2px solid var(--line); color:#fff; background:transparent; }
+  .btn-ghost:hover{ background:rgba(0,255,91,0.1); }
+  .flash-ok{ border:2px solid var(--line); padding:.5rem .75rem; border-radius:.5rem; margin-bottom:.75rem; }
+  .flash-err{ border:2px solid #ff4d4f; padding:.5rem .75rem; border-radius:.5rem; margin-bottom:.75rem; }
+  .divider{ border-top:2px solid var(--line); margin:.75rem 0 1.25rem; }
+  .dropdown-menu{background:#000;border:2px solid var(--line);z-index:2050;}
+  .dropdown-item{color:#fff;} .dropdown-item:hover{background:rgba(0,255,91,.1);}
+  footer{ margin-top:1.5rem; opacity:.9; }
+  .nav-link.active{ font-weight:700; text-decoration:underline; }
+  .smalltext{ font-size:1rem; }
+  .badge-node{display:inline-block;border:2px solid var(--line);border-radius:.5rem;padding:.2rem .5rem;margin:.15rem;}
+  /* Dark form controls */ .form-control,.form-select,input[type=text],input[type=password],input[type=number],input[type=url],input[type=email],textarea{ background:#000 !important; color:#fff !important; border:2px solid var(--line) !important; }
+  .form-control:focus,.form-select:focus,input[type=text]:focus,input[type=password]:focus,input[type=number]:focus,input[type=url]:focus,input[type=email]:focus,textarea:focus{ background:#000 !important; color:#fff !important; border-color:var(--line) !important; box-shadow:0 0 0 .25rem rgba(0,255,91,.25) !important; }
+  .form-check-input{ background:#000 !important; border:2px solid var(--line) !important; }
+  .form-check-input:checked{ background:var(--line) !important; border-color:var(--line) !important; }
+  ::placeholder{ color:#bbb !important; opacity:1 !important; }
+  label.form-label{ color:#fff !important; }
+  </style></head><body>';
+  echo '<div class="topbar py-2 px-3 d-flex justify-content-between align-items-center"><div class="d-flex align-items-baseline flex-wrap gap-2"><span class="fw-bold">'.htmlspecialchars($CALL).' · Node '.htmlspecialchars($NODE).'</span>'; if ($LOC!=='') echo '<span class="small">— '.htmlspecialchars($LOC).'</span>'; echo '</div><div><i class="bi bi-link-45deg"></i> <a href="'.htmlspecialchars($SITE).'" target="_blank" rel="noopener">efsc.co.uk</a></div></div>';
+  echo '<div class="container-fluid p-3 p-md-4">';
+  $nav=[ 'home'=>['/','Home'],'connections'=>['/connections.php','Links'],'core'=>['/core.php','Core'],'tones'=>['/tones.php','Tones'],'about'=>['/about.php','About'] ];
+  echo '<ul class="nav nav-pills mb-3">'; foreach($nav as $k=>$v){ $cls=($k===$active)?'nav-link active':'nav-link'; echo '<li class="nav-item"><a class="'.$cls.'" href="'.$v[0].'">'.$v[1].'</a></li>'; } echo '</ul>';
+}
+function render_footer(){ $ver = @file_get_contents(__DIR__.'/.dash-version')?:'dev'; echo '<footer class="smalltext d-flex justify-content-between align-items-center flex-wrap"><span>© 2025 · Developed by Mitchell – 2E0EMO</span><span class="mt-2 mt-md-0">Dashboard v'.htmlspecialchars($ver).'</span></footer></div><script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script></body></html>'; }
+PHP
+
+cat >"$DOCROOT/index.php" <<'PHP'
+<?php
+require __DIR__.'/common.php';
+
+/* UK groups first */
+if (is_array($NETS) && count($NETS)>1) {
+  usort($NETS, function($a,$b){
+    $au = preg_match('/^uk/i', $a['group']??'') ? 0 : 1;
+    $bu = preg_match('/^uk/i', $b['group']??'') ? 0 : 1;
+    if ($au !== $bu) return $au - $bu;
+    return strcasecmp($a['group']??'', $b['group']??'');
+  });
+}
+
+/* Stats */
+$stats = rpt_stats_parsed($NODE);
+$activeCount = count(connected_ids($NODE));
+$astUp = ast_uptime_line();
+$lastDTMF = last_dtmf_info(); // [ts, ago, line]
+
+/* Actions */
+$progress=[]; $flash=null; $pending=false;
+if ($CTL_ON && $_SERVER['REQUEST_METHOD']==='POST'){
+  $a = $_POST['action']??'';
+  if ($a==='connect'){
+    $t = isset($_POST['target'])?preg_replace('/\D+/','',$_POST['target']):'';
+    if ($t!=='' && preg_match('/^\d{3,9}$/',$t)){
+      if (is_connected($NODE,$t)) { $flash=['ok',"Already connected to $t"]; }
+      else {
+        $pending=true;
+        $progress[]="Disconnecting all (ilink 6)…"; disconnect_all($NODE);
+        $progress[]="Connecting via CLI (ilink 3 $t)…"; ast("rpt cmd $NODE ilink 3 $t");
+        $ok=false;
+        for ($i=0; $i<20; $i++){ usleep(500000); if (is_connected($NODE,$t)) { $ok=true; break; } }
+        if(!$ok){
+          $progress[]="Fallback DTMF (*3$t)…"; ast("rpt fun $NODE *3$t");
+          for ($i=0; $i<16; $i++){ usleep(500000); if (is_connected($NODE,$t)) { $ok=true; break; } }
+        }
+        $flash = $ok ? ['ok',"Connected to $t"] : ['error',"Connect sent but not visible after timeout."];
+        if(!$ok){ $progress[]="Tip: watch CLI (asterisk -rvvvvv) while connecting for diagnostics."; }
+      }
+    } else { $flash=['error','Select a target from the list.']; }
+  } elseif ($a==='disconnect_all'){
+    $progress[]="Disconnecting all (ilink 6)…"; disconnect_all($NODE);
+    $ok = (count(connected_ids($NODE))===0);
+    $flash = [$ok?'ok':'error',$ok?'All links disconnected':'Disconnect sent; links still present.'];
+  }
+}
+$currentLabel = choose_network_label($NODE, $NETS);
+render_header("$CALL · Node $NODE",'home',$pending?3:60);
+?>
+<div class="row g-3">
+  <div class="col-12 col-lg-6">
+    <div class="card">
+      <div class="card-header">Node Details</div>
+      <div class="card-body smalltext">
+        <div class="mb-2"><i class="bi bi-geo-alt icon"></i> <strong>Location:</strong> <?= htmlspecialchars($LOC ?: '-') ?></div>
+        <div class="mb-2"><i class="bi bi-broadcast-pin icon"></i> <strong>Band:</strong> <?= htmlspecialchars($BAND) ?> · <strong>RX:</strong> <?= htmlspecialchars($RX) ?> MHz · <strong>TX:</strong> <?= htmlspecialchars($TX) ?> MHz · <strong>CTCSS:</strong> <?= htmlspecialchars($CT) ?></div>
+        <div class="mb-2"><i class="bi bi-person-badge icon"></i> <strong>Keeper:</strong> <?= htmlspecialchars($KEEP) ?> · <strong>Assistant:</strong> <?= htmlspecialchars($ASSI) ?></div>
+        <div class="divider"></div>
+        <div class="mb-1"><i class="bi bi-activity icon"></i> <strong>System Uptime:</strong> <?= htmlspecialchars($uptime ?: '-') ?></div>
+        <div class="mb-1"><i class="bi bi-speedometer2 icon"></i> <strong>Load:</strong> <?= htmlspecialchars($load ?: '-') ?></div>
+        <div class="mb-1"><i class="bi bi-memory icon"></i> <strong>RAM:</strong> <?= htmlspecialchars($memory ?: '-') ?></div>
+        <div class="mb-2"><i class="bi bi-hdd-network icon"></i> <strong>Disk:</strong> <?= htmlspecialchars($disk ?: '-') ?></div>
+        <div class="mb-1"><i class="bi bi-radio icon"></i> <strong>Radio:</strong> <?= htmlspecialchars(trim(($RAD_MAKE?:'').' '.$RAD) ?: 'Unknown') ?></div>
+        <div class="mb-1"><i class="bi bi-pc icon"></i> <strong>Node HW:</strong> <?= htmlspecialchars(trim(($MAKE?:'').' '.$MODL) ?: 'Unknown') ?></div>
+        <div class="mb-1"><i class="bi bi-cpu-fill icon"></i> <strong>CPU:</strong> <?= htmlspecialchars($cpu ?: 'Unknown') ?> (<?= htmlspecialchars($arch) ?>)</div>
+        <div class="mb-1"><i class="bi bi-gear icon"></i> <strong>Kernel:</strong> <?= htmlspecialchars($kern) ?></div>
+        <div class="mb-1"><i class="bi bi-terminal icon"></i> <strong>OS:</strong> <?= htmlspecialchars($os ?: 'Unknown') ?></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-12 col-lg-6">
+    <div class="card mb-3">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <span>Node Stats</span>
+        <span class="smalltext"><i class="bi bi-diagram-3 icon"></i> <strong>Current:</strong> <strong><?= htmlspecialchars($currentLabel) ?></strong></span>
+      </div>
+      <div class="card-body smalltext">
+        <div class="row g-2">
+          <div class="col-6"><i class="bi bi-link-45deg icon"></i> <strong>Active links:</strong> <?= (int)$activeCount ?></div>
+          <div class="col-6"><i class="bi bi-soundwave icon"></i> <strong>Total keyups:</strong> <?= $stats['keyups']!==null ? (int)$stats['keyups'] : '—' ?></div>
+          <div class="col-6"><i class="bi bi-keyboard icon"></i> <strong>Last DTMF:</strong>
+            <?php if($lastDTMF[0]): ?><?= htmlspecialchars(date('Y-m-d H:i:s', $lastDTMF[0]).' ('.$lastDTMF[1].')') ?><?php else: ?>—<?php endif; ?>
+          </div>
+          <div class="col-6"><i class="bi bi-thermometer-half icon"></i> <strong>CPU temp:</strong> <?= htmlspecialchars(cpu_temp_text()) ?></div>
+          <div class="col-12"><i class="bi bi-clock-history icon"></i> <strong>Asterisk uptime:</strong> <?= htmlspecialchars($astUp ?: '—') ?></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">Network</div>
+      <div class="card-body smalltext">
+        <?php if($CTL_ON): ?>
+        <form method="post" class="d-flex flex-wrap align-items-center gap-2" id="netForm">
+          <label class="me-2"><strong>Select:</strong></label>
+          <div class="dropdown">
+            <button class="btn btn-ghost dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false" id="netBtn" disabled>Select a network</button>
+            <ul class="dropdown-menu" aria-labelledby="netBtn" style="max-height:260px;overflow-y:auto;">
+              <?php foreach($NETS as $grp){ $g=$grp['group']??'Networks';
+                echo '<li><h6 class="dropdown-header" style="color:#fff;">'.htmlspecialchars($g).'</h6></li>';
+                foreach(($grp['items']??[]) as $it){
+                  $id=strval($it['id']??''); if($id==='') continue;
+                  $nm = ($it['name']??$g).' — '.$id;
+                  echo '<li><a class="dropdown-item" href="#" data-val="'.htmlspecialchars($id).'">'.htmlspecialchars($nm).'</a></li>';
+                }
+                echo '<li><hr class="dropdown-divider"/></li>';
+              } ?>
+            </ul>
+          </div>
+          <input type="hidden" name="target" id="targetInput" value="">
+          <button class="btn btn-ghost" name="action" value="connect" type="submit" id="btnConnect" disabled><i class="bi bi-arrow-left-right icon"></i> Connect</button>
+          <button class="btn btn-ghost" name="action" value="disconnect_all" type="submit"><i class="bi bi-slash-circle icon"></i> Disconnect All</button>
+        </form>
+        <?php else: ?><div>Control disabled.</div><?php endif; ?>
+
+        <?php if(isset($flash)): ?>
+          <div class="<?= $flash[0]==='ok'?'flash-ok':'flash-err' ?> mt-3"><?= htmlspecialchars($flash[1]) ?></div>
+        <?php endif; ?>
+        <?php if(!empty($progress)): ?>
+          <div class="working mt-2">
+            <div><i class="bi bi-gear-wide-connected icon"></i> Working …</div>
+            <?php foreach ($progress as $p): ?><div class="mt-1"><?= htmlspecialchars($p) ?></div><?php endforeach; ?>
+            <div class="mt-2">This page updates automatically.</div>
+          </div>
+        <?php endif; ?>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function(){
+  const btn=document.getElementById('netBtn');
+  const targ=document.getElementById('targetInput');
+  const btnConn=document.getElementById('btnConnect');
+  if(btn) btn.disabled=false;
+  document.querySelectorAll('.dropdown-item[data-val]').forEach(a=>{
+    a.addEventListener('click', (e)=>{
+      e.preventDefault();
+      const id=a.getAttribute('data-val');
+      targ.value = id;
+      if (btn) btn.textContent = a.textContent.trim();
+      if (btnConn) btnConn.disabled = false;
+    });
+  });
+})();
+</script>
+<?php render_footer(); ?>
+PHP
+
+cat >"$DOCROOT/tones.php" <<'PHP'
+<?php
+require __DIR__.'/common.php';
+function tone_send_single($node,$which){
+  $direct = [
+    '70'=>['ilink','5'],
+    '80'=>['status','11'],
+    '81'=>['status','12'],
+    '82'=>['status','3']
+  ];
+  if(!isset($direct[$which])) return ['error','Unsupported action'];
+  $verb=$direct[$which][0]; $arg=$direct[$which][1];
+  $labels=['70'=>"What's connected?",'80'=>'Play ID','81'=>'Play Time','82'=>'Version'];
+  ast("rpt cmd $node $verb $arg"); return ['ok',$labels[$which].' sent'];
+}
+$flash=null; $pending=false;
+if ($CTL_ON && $_SERVER['REQUEST_METHOD']==='POST'){
+  $a = $_POST['action']??'';
+  if ($a==='tone'){
+    $which = $_POST['which']??'';
+    $allowed = ['70','80','81','82'];
+    if(!in_array($which,$allowed,true)){ $flash=['error','Unsupported action.']; }
+    else { $pending=true; $flash=tone_send_single($NODE,$which); }
+  }
+}
+render_header("$CALL · Node $NODE",'tones',$pending?3:60);
+?>
+<div class="card">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span>Local Audio (DTMF)</span>
+    <span class="smalltext"><i class="bi bi-shield-check icon"></i> <strong>Licensed amateurs only</strong></span>
+  </div>
+  <div class="card-body smalltext">
+    <?php if(isset($flash)): ?>
+      <div class="<?= $flash[0]==='ok'?'flash-ok':'flash-err' ?>"><?= htmlspecialchars($flash[1]) ?></div>
+    <?php endif; ?>
+    <form id="dtmfForm" method="post" class="d-flex flex-wrap align-items-center gap-2">
+      <input type="hidden" name="action" value="tone">
+      <input type="hidden" name="which" id="toneWhich" value="">
+      <div class="form-check me-2">
+        <input class="form-check-input" type="checkbox" value="" id="licenceCheck">
+        <label class="form-check-label" for="licenceCheck">I am a licensed amateur.</label>
+      </div>
+      <button type="button" class="btn btn-ghost dtmf-btn" data-tone="70"><i class="bi bi-list-ul icon"></i> What’s connected? (*70)</button>
+      <button type="button" class="btn btn-ghost dtmf-btn" data-tone="80"><i class="bi bi-broadcast icon"></i> Play ID (*80)</button>
+      <button type="button" class="btn btn-ghost dtmf-btn" data-tone="81"><i class="bi bi-clock icon"></i> Play Time (*81)</button>
+      <button type="button" class="btn btn-ghost dtmf-btn" data-tone="82"><i class="bi bi-globe icon"></i> Version (*82)</button>
+    </form>
+  </div>
+</div>
+<script>
+(function(){
+  const which=document.getElementById('toneWhich');
+  const form=document.getElementById('dtmfForm');
+  const ok=document.getElementById('licenceCheck');
+  document.querySelectorAll('.dtmf-btn').forEach(b=>{
+    b.addEventListener('click', ()=>{
+      if(!ok.checked){ b.blur(); alert('Please confirm you are a licensed amateur.'); return; }
+      which.value=b.getAttribute('data-tone'); form.submit();
+    });
+  });
+})();
+</script>
+<?php render_footer(); ?>
+PHP
+
+cat >"$DOCROOT/connections.php" <<'PHP'
+<?php
+require __DIR__.'/common.php';
+$links_raw  = ast("rpt links $NODE");
+$lstats_raw = ast("rpt lstats $NODE");
+$direct_ids = ids_from_lstats($lstats_raw,$NODE); if (empty($direct_ids)) $direct_ids = ids_from_links($links_raw,$NODE);
+$stats = (function($txt){
+  $o=[]; foreach(preg_split('/\R/',$txt) as $ln){
+    if(preg_match('/T?(\d{3,9})/', $ln, $nm)){
+      $id=$nm[1]; $loss=null; $ping=null;
+      if(preg_match('/loss\s*[:=]\s*([0-9.]+)\%/i',$ln,$m)) $loss=$m[1];
+      if(preg_match('/ping\s*[:=]\s*([0-9.]+)\s*ms/i',$ln,$m)) $ping=$m[1];
+      if(!isset($o[$id])) $o[$id]=['loss'=>$loss,'ping'=>$ping];
+      else { if($loss!==null) $o[$id]['loss']=$loss; if($ping!==null) $o[$id]['ping']=$ping; }
+    }
+  } return $o;
+})($lstats_raw);
+$expanded = ast("rpt nodes $NODE");
+render_header("$CALL · Node $NODE",'connections',30);
+?>
+<div class="row g-3">
+  <div class="col-12">
+    <div class="card mb-3">
+      <div class="card-header">Direct Links</div>
+      <div class="card-body">
+        <?php if(!empty($direct_ids)): ?>
+          <?php foreach ($direct_ids as $nid):
+            $loss=$stats[$nid]['loss']??null; $ping=$stats[$nid]['ping']??null; ?>
+            <span class="badge-node">
+              <?= htmlspecialchars($nid) ?>
+              <?php if($loss!==null || $ping!==null): ?>
+                <small class="ms-1"><?= $loss!==null?$loss.'%':'' ?><?= ($loss!==null && $ping!==null)?', ':'' ?><?= $ping!==null?$ping.'ms':'' ?></small>
+              <?php endif; ?>
+            </span>
+          <?php endforeach; ?>
+        <?php else: ?>
+          <span><i class="bi bi-plug icon"></i> No direct links detected.</span>
+        <?php endif; ?>
+      </div>
+    </div>
+  </div>
+  <div class="col-12">
+    <div class="card">
+      <div class="card-header">All Nodes (raw expanded)</div>
+      <div class="card-body"><pre><?= htmlspecialchars($expanded ?: '—') ?></pre></div>
+    </div>
+  </div>
+</div>
+<?php render_footer(); ?>
+PHP
+
+cat >"$DOCROOT/core.php" <<'PHP'
+<?php
+require __DIR__.'/common.php';
+$nodes   = ast("rpt nodes $NODE");
+$lstats  = ast("rpt lstats $NODE");
+$chans   = ast("core show channels concise");
+$upt     = ast("core show uptime");
+render_header("$CALL · Node $NODE",'core',45);
+?>
+<div class="row g-3">
+  <div class="col-12 col-lg-6">
+    <div class="card"><div class="card-header">rpt nodes (raw)</div>
+      <div class="card-body"><pre><?= htmlspecialchars($nodes ?: '—') ?></pre></div>
+    </div>
+  </div>
+  <div class="col-12 col-lg-6">
+    <div class="card"><div class="card-header">rpt lstats (raw)</div>
+      <div class="card-body"><pre><?= htmlspecialchars($lstats ?: '—') ?></pre></div>
+    </div>
+  </div>
+  <div class="col-12">
+    <div class="card"><div class="card-header">core show channels concise</div>
+      <div class="card-body"><pre><?= htmlspecialchars($chans ?: '—') ?></pre></div>
+    </div>
+  </div>
+  <div class="col-12">
+    <div class="card"><div class="card-header">core show uptime</div>
+      <div class="card-body"><pre><?= htmlspecialchars($upt ?: '—') ?></pre></div>
+    </div>
+  </div>
+</div>
+<?php render_footer(); ?>
+PHP
+
+cat >"$DOCROOT/about.php" <<'PHP'
+<?php
+require __DIR__.'/common.php';
+$ver = @file_get_contents(__DIR__.'/.dash-version')?:'dev';
+render_header("$CALL · Node $NODE",'about',null);
+?>
+<div class="card">
+  <div class="card-header">About</div>
+  <div class="card-body smalltext">
+    <p><strong><?= htmlspecialchars($CALL) ?> · Node <?= htmlspecialchars($NODE) ?></strong></p>
+    <p>Custom AllStarLink dashboard with high-contrast ham-radio theme.</p>
+    <ul>
+      <li>Developed by Mitchell – 2E0EMO (Assistant: M7ORN)</li>
+      <li>Project site: <a href="<?= htmlspecialchars($SITE) ?>" target="_blank" rel="noopener">efsc.co.uk</a></li>
+      <li>Version: <strong><?= htmlspecialchars($ver) ?></strong></li>
+    </ul>
+  </div>
+</div>
+<?php render_footer(); ?>
+PHP
+
+# Admin with tabs: Station, Control & Networks, Utilities, Config (SSL script)
+cat >"$DOCROOT/admin.php" <<'PHP'
+<?php
+declare(strict_types=1);
+session_start();
+require __DIR__.'/common.php';
+
+/* helpers */
+function cfg_load(): array { $p=__DIR__.'/config.json'; $raw=@file_get_contents($p); $j=json_decode($raw?: "{}", true); return is_array($j)?$j:[]; }
+function cfg_save(array $data): bool { $p=__DIR__.'/config.json'; $json=json_encode($data, JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES); if($json===false) return false; $ok=@file_put_contents($p,$json,LOCK_EX)!==false; if($ok){ @chown($p,'www-data'); @chgrp($p,'www-data'); } return $ok; }
+function csrf_token(): string { if (empty($_SESSION['_csrf'])) $_SESSION['_csrf']=bin2hex(random_bytes(16)); return $_SESSION['_csrf']; }
+function csrf_check(): bool { return isset($_POST['_csrf']) && hash_equals($_SESSION['_csrf'] ?? '', strval($_POST['_csrf'])); }
+function flash(string $k,string $m): void { $_SESSION['_flash']=[$k,$m]; }
+function flash_get(): ?array { $f=$_SESSION['_flash']??null; unset($_SESSION['_flash']); return $f; }
+function clean_text(string $s,int $m=200): string { $s=trim($s); return mb_substr($s,0,$m); }
+function clean_digits(string $s,int $min=3,int $max=9): string { $d=preg_replace('/\D+/','',$s); if($d===null) return ''; return preg_match('/^\d{'.$min.','.$max.'}$/',$d)?$d:''; }
+
+/* auth bootstrap */
+$CFG = cfg_load();
+$CFG['control'] = $CFG['control'] ?? ['enabled'=>true,'secret'=>''];
+$HAVE_SECRET = !empty($CFG['control']['secret']);
+$LOGGED_IN = !empty($_SESSION['admin_ok']);
+
+if (!$HAVE_SECRET) {
+  if ($_SERVER['REQUEST_METHOD']==='POST' && ($_POST['action'] ?? '')==='set_first_secret') {
+    if (!csrf_check()) { http_response_code(400); die('Bad CSRF'); }
+    $s = clean_text($_POST['new_secret'] ?? '', 128);
+    if (strlen($s) < 4) { flash('error','Password must be at least 4 characters.'); }
+    else { $CFG['control']['secret']=$s; if(cfg_save($CFG)){ $_SESSION['admin_ok']=true; header('Location:/admin.php?ok=init'); exit; } else flash('error','Failed to write config.json'); }
+  }
+  $f=flash_get(); render_header("Admin",'admin',null); ?>
+  <div class="card"><div class="card-header">Set Admin Password</div><div class="card-body smalltext">
+    <?php if($f): ?><div class="<?= $f[0]==='ok'?'flash-ok':'flash-err' ?>"><?= htmlspecialchars($f[1]) ?></div><?php endif; ?>
+    <form method="post" class="d-flex flex-wrap gap-2">
+      <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>">
+      <input type="hidden" name="action" value="set_first_secret">
+      <input type="password" name="new_secret" class="form-control" placeholder="New password (min 4 chars)" required style="max-width:260px;">
+      <button class="btn btn-ghost" type="submit"><i class="bi bi-key icon"></i> Save Password</button>
+    </form>
+  </div></div><?php render_footer(); exit;
+}
+
+if (!$LOGGED_IN) {
+  if ($_SERVER['REQUEST_METHOD']==='POST' && ($_POST['action'] ?? '')==='login') {
+    if (!csrf_check()) { http_response_code(400); die('Bad CSRF'); }
+    $k = strval($_POST['key'] ?? '');
+    if (hash_equals($CFG['control']['secret'], $k)) { $_SESSION['admin_ok']=true; header('Location:/admin.php'); exit; }
+    else { flash('error','Incorrect password.'); }
+  }
+  $f=flash_get(); render_header("Admin",'admin',null); ?>
+  <div class="card"><div class="card-header">Admin Login</div><div class="card-body smalltext">
+    <?php if($f): ?><div class="<?= $f[0]==='ok'?'flash-ok':'flash-err' ?>"><?= htmlspecialchars($f[1]) ?></div><?php endif; ?>
+    <form method="post" class="d-flex flex-wrap gap-2">
+      <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>">
+      <input type="hidden" name="action" value="login">
+      <input type="password" name="key" class="form-control" placeholder="Password" required style="max-width:240px;">
+      <button class="btn btn-ghost" type="submit"><i class="bi bi-box-arrow-in-right icon"></i> Login</button>
+    </form>
+    <div class="mt-3">Password is <code>control.secret</code> in <code>config.json</code>.</div>
+  </div></div><?php render_footer(); exit;
+}
+
+/* handle posts */
+if ($_SERVER['REQUEST_METHOD']==='POST') {
+  if (!csrf_check()) { http_response_code(400); die('Bad CSRF'); }
+  $act = $_POST['action'] ?? '';
+  if ($act==='logout'){ session_destroy(); header('Location:/admin.php?out=1'); exit; }
+
+  $CFG = cfg_load();
+  $CFG['station'] = $CFG['station'] ?? [];
+  $CFG['control'] = $CFG['control'] ?? ['enabled'=>true,'secret'=>''];
+  $CFG['networks'] = is_array($CFG['networks'] ?? null) ? $CFG['networks'] : [];
+
+  if ($act==='save_station'){
+    $st = &$CFG['station'];
+    $n = clean_digits($_POST['node'] ?? '');
+    if ($n===''){ flash('error','Node must be 3–9 digits.'); header('Location:/admin.php'); exit; }
+    $st['node']=$n;  $CFG['node']=$n;
+
+    $st['callsign']       = clean_text($_POST['callsign'] ?? '', 32);
+    $st['location']       = clean_text($_POST['location'] ?? '', 120);
+    $st['band']           = clean_text($_POST['band'] ?? '', 16);
+    $st['rxfreq']         = clean_text($_POST['rxfreq'] ?? '', 16);
+    $st['txfreq']         = clean_text($_POST['txfreq'] ?? '', 16);
+    $st['ctcss']          = clean_text($_POST['ctcss'] ?? '', 16);
+    $st['keeper']         = clean_text($_POST['keeper'] ?? '', 64);
+    $st['assistant']      = clean_text($_POST['assistant'] ?? '', 64);
+
+    $st['radio_make']     = clean_text($_POST['radio_make'] ?? '', 64);
+    $st['radio_model']    = clean_text($_POST['radio_model'] ?? '', 64);
+    $st['hardware_make']  = clean_text($_POST['hardware_make'] ?? '', 64);
+    $st['hardware_model'] = clean_text($_POST['hardware_model'] ?? '', 64);
+
+    $CFG['site_link']     = clean_text($_POST['site_link'] ?? '', 200);
+
+    if (cfg_save($CFG)) flash('ok','Station details saved.'); else flash('error','Failed to save config.json');
+    header('Location:/admin.php'); exit;
+  }
+
+  if ($act==='save_control'){
+    $en = isset($_POST['enabled']) && $_POST['enabled']==='1';
+    $CFG['control']['enabled'] = $en;
+    $new = strval($_POST['secret'] ?? ''); if ($new!=='') $CFG['control']['secret']=$new;
+    if (cfg_save($CFG)) flash('ok','Control settings saved.'); else flash('error','Failed to save config.json');
+    header('Location:/admin.php'); exit;
+  }
+
+  if ($act==='add_group'){
+    $g = clean_text($_POST['group_name'] ?? '', 80);
+    if ($g===''){ flash('error','Group name required.'); header('Location:/admin.php'); exit; }
+    $CFG['networks'][]=['group'=>$g,'items'=>[]];
+    if (cfg_save($CFG)) flash('ok','Group added.'); else flash('error','Failed to save.');
+    header('Location:/admin.php'); exit;
+  }
+
+  if ($act==='del_group'){
+    $gi = intval($_POST['gi'] ?? -1);
+    if (isset($CFG['networks'][$gi])) array_splice($CFG['networks'],$gi,1);
+    if (cfg_save($CFG)) flash('ok','Group deleted.'); else flash('error','Failed to save.');
+    header('Location:/admin.php'); exit;
+  }
+
+  if ($act==='add_item'){
+    $gi = intval($_POST['gi'] ?? -1);
+    $name = clean_text($_POST['name'] ?? '', 80);
+    $id   = clean_digits($_POST['id'] ?? '');
+    if (!isset($CFG['networks'][$gi])) { flash('error','Bad group index.'); header('Location:/admin.php'); exit; }
+    if ($name==='' || $id===''){ flash('error','Name and numeric Node ID required.'); header('Location:/admin.php'); exit; }
+    $CFG['networks'][$gi]['items'][]=['name'=>$name,'id'=>$id];
+    if (cfg_save($CFG)) flash('ok','Node added to group.'); else flash('error','Failed to save.');
+    header('Location:/admin.php'); exit;
+  }
+
+  if ($act==='del_item'){
+    $gi = intval($_POST['gi'] ?? -1); $ii = intval($_POST['ii'] ?? -1);
+    if (isset($CFG['networks'][$gi]['items'][$ii])) array_splice($CFG['networks'][$gi]['items'],$ii,1);
+    if (cfg_save($CFG)) flash('ok','Node removed.'); else flash('error','Failed to save.');
+    header('Location:/admin.php'); exit;
+  }
+
+  if ($act==='quick_uk'){
+    $added=0; $gidx=null;
+    foreach(($CFG['networks']??[]) as $i=>$g){ if(preg_match('/^uk/i',$g['group']??'')){ $gidx=$i; break; } }
+    if($gidx===null){ array_unshift($CFG['networks'],['group'=>'UK & Local','items'=>[]]); $gidx=0; }
+    $seen=[]; foreach($CFG['networks'][$gidx]['items'] as $it){ $seen[$it['id']]=1; }
+    foreach([['name'=>'HUBNet UK','id'=>'41522'],['name'=>'FreeSTAR UK Hub','id'=>'53009']] as $it){
+      if(empty($seen[$it['id']])){ $CFG['networks'][$gidx]['items'][]=$it; $added++; }
+    }
+    if (cfg_save($CFG)) flash('ok', $added? "Added $added UK entries." : 'UK entries already present.');
+    else flash('error','Failed to save.');
+    header('Location:/admin.php'); exit;
+  }
+
+  /* Utilities actions */
+  if ($act==='svc_ast_restart'){
+    $out = sh('sudo -n systemctl restart asterisk && echo OK || echo FAIL');
+    if (strpos($out,'OK')!==false) flash('ok','Asterisk restarted.');
+    else {
+      $out2 = sh('sudo -n service asterisk restart && echo OK || echo FAIL');
+      if (strpos($out2,'OK')!==false) flash('ok','Asterisk restarted (service).');
+      else flash('error','Could not restart Asterisk (sudo permission needed).');
+    }
+    header('Location:/admin.php#tab-utils'); exit;
+  }
+  if ($act==='node_reboot'){
+    $ok = sh('sudo -n /sbin/reboot && echo OK || echo FAIL');
+    if (strpos($ok,'OK')!==false) flash('ok','Reboot command sent.');
+    else flash('error','Could not reboot (sudo permission needed).');
+    header('Location:/admin.php#tab-utils'); exit;
+  }
+
+  flash('error','Unknown action.'); header('Location:/admin.php'); exit;
+}
+
+/* render admin (with tabs) */
+$CFG = cfg_load();
+$station = $CFG['station'] ?? [];
+$control = $CFG['control'] ?? ['enabled'=>true,'secret'=>''];
+$nets    = is_array($CFG['networks'] ?? null) ? $CFG['networks'] : [];
+
+$f=flash_get(); render_header("Admin",'admin',null); ?>
+<div class="d-flex justify-content-between align-items-center mb-2 flex-wrap">
+  <div class="h5 m-0">Admin</div>
+  <form method="post" class="m-0">
+    <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>">
+    <input type="hidden" name="action" value="logout">
+    <button class="btn btn-ghost btn-sm"><i class="bi bi-box-arrow-right icon"></i> Log out</button>
+  </form>
+</div>
+<?php if($f): ?><div class="<?= $f[0]==='ok'?'flash-ok':'flash-err' ?> mb-3"><?= htmlspecialchars($f[1]) ?></div><?php endif; ?>
+
+<ul class="nav nav-tabs mb-3" role="tablist">
+  <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-station" type="button" role="tab">Station</button></li>
+  <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-control" type="button" role="tab">Control & Networks</button></li>
+  <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-utils" type="button" role="tab">Utilities</button></li>
+  <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-config" type="button" role="tab">Config</button></li>
+</ul>
+
+<div class="tab-content">
+  <!-- Station -->
+  <div class="tab-pane fade show active" id="tab-station" role="tabpanel">
+    <div class="card">
+      <div class="card-header">Station Details</div>
+      <div class="card-body smalltext">
+        <form method="post" class="row g-2">
+          <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>">
+          <input type="hidden" name="action" value="save_station">
+          <div class="col-6"><label class="form-label">Node (digits)</label><input name="node" class="form-control" required pattern="\d{3,9}" inputmode="numeric" value="<?= htmlspecialchars($station['node'] ?? $CFG['node'] ?? '') ?>"><div class="form-text">Your AllStarLink node number.</div></div>
+          <div class="col-6"><label class="form-label">Callsign</label><input name="callsign" class="form-control" value="<?= htmlspecialchars($station['callsign'] ?? '') ?>"></div>
+          <div class="col-12"><label class="form-label">Location</label><input name="location" class="form-control" value="<?= htmlspecialchars($station['location'] ?? '') ?>"></div>
+          <div class="col-3"><label class="form-label">Band</label><input name="band" class="form-control" value="<?= htmlspecialchars($station['band'] ?? '') ?>"></div>
+          <div class="col-3"><label class="form-label">RX (MHz)</label><input name="rxfreq" class="form-control" value="<?= htmlspecialchars($station['rxfreq'] ?? '') ?>"></div>
+          <div class="col-3"><label class="form-label">TX (MHz)</label><input name="txfreq" class="form-control" value="<?= htmlspecialchars($station['txfreq'] ?? '') ?>"></div>
+          <div class="col-3"><label class="form-label">CTCSS</label><input name="ctcss" class="form-control" value="<?= htmlspecialchars($station['ctcss'] ?? '') ?>"></div>
+          <div class="col-6"><label class="form-label">Radio make</label><input name="radio_make" class="form-control" value="<?= htmlspecialchars($station['radio_make'] ?? '') ?>"><div class="form-text">Brand of the transceiver.</div></div>
+          <div class="col-6"><label class="form-label">Radio model</label><input name="radio_model" class="form-control" value="<?= htmlspecialchars($station['radio_model'] ?? '') ?>"><div class="form-text">Model (e.g. GM340, FT-7900).</div></div>
+          <div class="col-6"><label class="form-label">Node HW make</label><input name="hardware_make" class="form-control" value="<?= htmlspecialchars($station['hardware_make'] ?? '') ?>"><div class="form-text">Brand of host (e.g. Raspberry Pi, Wyse).</div></div>
+          <div class="col-6"><label class="form-label">Node HW model</label><input name="hardware_model" class="form-control" value="<?= htmlspecialchars($station['hardware_model'] ?? '') ?>"><div class="form-text">Model (e.g. Pi 4B 2GB).</div></div>
+          <div class="col-12"><label class="form-label">Site link</label><input name="site_link" class="form-control" value="<?= htmlspecialchars($CFG['site_link'] ?? '') ?>"></div>
+          <div class="col-12 mt-2"><button class="btn btn-ghost" type="submit"><i class="bi bi-save icon"></i> Save Station</button></div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Control & Networks -->
+  <div class="tab-pane fade" id="tab-control" role="tabpanel">
+    <div class="card">
+      <div class="card-header">Control</div>
+      <div class="card-body smalltext">
+        <form method="post" class="d-flex flex-wrap align-items-end gap-2">
+          <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>">
+          <input type="hidden" name="action" value="save_control">
+          <div class="form-check me-3"><input class="form-check-input" type="checkbox" id="ctlEnabled" name="enabled" value="1" <?= !empty($control['enabled'])?'checked':'' ?>><label for="ctlEnabled" class="form-check-label">Enable connect/DTMF controls</label></div>
+          <div><label class="form-label">Control Secret (admin password)</label><input type="password" name="secret" class="form-control" placeholder="Leave blank to keep existing" style="min-width:260px;"><div class="form-text">Used for /admin login.</div></div>
+          <div><button class="btn btn-ghost mt-2" type="submit"><i class="bi bi-key icon"></i> Save Control</button></div>
+        </form>
+      </div>
+    </div>
+
+    <div class="card mt-3">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <span>Networks</span>
+        <form method="post" class="m-0">
+          <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>">
+          <input type="hidden" name="action" value="quick_uk">
+          <button class="btn btn-ghost btn-sm" type="submit"><i class="bi bi-plus-circle icon"></i> Quick-add UK</button>
+        </form>
+      </div>
+      <div class="card-body smalltext">
+        <?php if (empty($nets)): ?><div class="mb-2">No groups yet.</div><?php endif; ?>
+        <?php foreach ($nets as $gi=>$g): $items=is_array($g['items']??null)?$g['items']:[]; ?>
+          <div class="border p-2 mb-3" style="border:2px solid var(--line); border-radius:.5rem;">
+            <div class="d-flex justify-content-between align-items-center">
+              <div class="fw-bold"><?= htmlspecialchars($g['group'] ?? 'Group') ?></div>
+              <form method="post" onsubmit="return confirm('Delete this group?');" class="m-0">
+                <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>"><input type="hidden" name="action" value="del_group"><input type="hidden" name="gi" value="<?= intval($gi) ?>">
+                <button class="btn btn-ghost btn-sm" type="submit"><i class="bi bi-trash icon"></i> Delete Group</button>
+              </form>
+            </div>
+            <?php if (empty($items)): ?>
+              <div class="mt-2">No nodes in this group.</div>
+            <?php else: ?>
+              <div class="mt-2">
+                <?php foreach ($items as $ii=>$it): ?>
+                  <span class="badge-node">
+                    <?= htmlspecialchars(($it['name'] ?? 'Node').' — '.($it['id'] ?? '')) ?>
+                    <form method="post" class="d-inline ms-1" onsubmit="return confirm('Remove this node?');">
+                      <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>"><input type="hidden" name="action" value="del_item"><input type="hidden" name="gi" value="<?= intval($gi) ?>"><input type="hidden" name="ii" value="<?= intval($ii) ?>">
+                      <button class="btn btn-sm btn-ghost py-0" title="Remove"><i class="bi bi-x-circle icon"></i></button>
+                    </form>
+                  </span>
+                <?php endforeach; ?>
+              </div>
+            <?php endif; ?>
+            <form method="post" class="d-flex flex-wrap align-items-end gap-2 mt-2">
+              <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>"><input type="hidden" name="action" value="add_item"><input type="hidden" name="gi" value="<?= intval($gi) ?>">
+              <div><label class="form-label">Name</label><input name="name" class="form-control" placeholder="e.g. HUBNet UK" required></div>
+              <div><label class="form-label">Node ID</label><input name="id" class="form-control" placeholder="digits" required pattern="\d{3,9}" inputmode="numeric" style="max-width:160px;"></div>
+              <div class="mt-4"><button class="btn btn-ghost" type="submit"><i class="bi bi-plus-circle icon"></i> Add Node</button></div>
+            </form>
+          </div>
+        <?php endforeach; ?>
+        <form method="post" class="d-flex flex-wrap align-items-end gap-2">
+          <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>"><input type="hidden" name="action" value="add_group">
+          <div><label class="form-label">New Group</label><input name="group_name" class="form-control" placeholder="e.g. UK & Local" required></div>
+          <div class="mt-4"><button class="btn btn-ghost" type="submit"><i class="bi bi-plus-square icon"></i> Add Group</button></div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Utilities -->
+  <div class="tab-pane fade" id="tab-utils" role="tabpanel">
+    <div class="card">
+      <div class="card-header">Utilities</div>
+      <div class="card-body smalltext">
+        <?php
+          $priv_list = sh("ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | tr '\\n' ' '");
+          if ($priv_list==='') $priv_list = sh("hostname -I | tr '\\n' ' '");
+          $pub = sh("dig +short myip.opendns.com @resolver1.opendns.com"); if ($pub==='') $pub = sh("curl -s https://api.ipify.org"); if ($pub==='') $pub = sh("wget -qO- https://api.ipify.org"); if ($pub==='') $pub = 'Unknown';
+          $svc = sh("systemctl is-active asterisk || service asterisk status | head -n1");
+        ?>
+        <div class="row g-2 mb-2">
+          <div class="col-12 col-md-6"><i class="bi bi-hdd-network icon"></i> <strong>Private IP(s):</strong> <?= htmlspecialchars(trim($priv_list) ?: 'Unknown') ?></div>
+          <div class="col-12 col-md-6"><i class="bi bi-globe icon"></i> <strong>Public IP:</strong> <?= htmlspecialchars(trim($pub)) ?></div>
+          <div class="col-12"><i class="bi bi-activity icon"></i> <strong>Asterisk status:</strong> <?= htmlspecialchars(trim($svc) ?: 'Unknown') ?></div>
+        </div>
+        <form method="post" class="d-flex flex-wrap gap-2 mt-2">
+          <input type="hidden" name="_csrf" value="<?= htmlspecialchars(csrf_token()) ?>">
+          <button class="btn btn-ghost" name="action" value="svc_ast_restart" type="submit" onclick="return confirm('Restart Asterisk now? Calls will drop.');"><i class="bi bi-arrow-repeat icon"></i> Restart Asterisk</button>
+          <button class="btn btn-ghost" name="action" value="node_reboot" type="submit" onclick="return confirm('Reboot the node now? This will interrupt service.');"><i class="bi bi-power icon"></i> Reboot Node</button>
+        </form>
+        <div class="mt-3">
+          <div class="small">Restart/Reboot require passwordless sudo for the web user.</div>
+          <pre class="mt-2" style="white-space:pre-wrap;">Run: /usr/local/sbin/asl-dash-sudo-setup</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Config -->
+  <div class="tab-pane fade" id="tab-config" role="tabpanel">
+    <div class="card">
+      <div class="card-header">SSL Setup (copy into PuTTY if needed)</div>
+      <div class="card-body smalltext">
+        <p>For a real HTTPS certificate (Let’s Encrypt), point your domain (e.g. <code>node.example.com</code>) to this node’s public IP and run:</p>
+<pre style="white-space:pre-wrap;"># Install tools (Debian/Ubuntu):
+sudo apt-get update -y
+sudo apt-get install -y certbot python3-certbot-apache
+
+# Issue certificate (replace DOMAIN & EMAIL):
+sudo certbot --apache -d DOMAIN -m EMAIL --agree-tos --redirect -n
+</pre>
+        <p>Self-signed fallback (works without a domain):</p>
+<pre style="white-space:pre-wrap;">sudo a2enmod ssl
+sudo openssl req -x509 -nodes -newkey rsa:2048 -days 365 \
+  -keyout /etc/ssl/private/asl-dash.key \
+  -out /etc/ssl/certs/asl-dash.crt \
+  -subj "/CN=$(hostname -f)"
+sudo cp /etc/apache2/sites-available/default-ssl.conf /etc/apache2/sites-available/asl-dash-ssl.conf
+sudo sed -i 's#ssl/certs/ssl-cert-snakeoil.pem#ssl/certs/asl-dash.crt#' /etc/apache2/sites-available/asl-dash-ssl.conf
+sudo sed -i 's#ssl/private/ssl-cert-snakeoil.key#ssl/private/asl-dash.key#' /etc/apache2/sites-available/asl-dash-ssl.conf
+sudo a2ensite asl-dash-ssl.conf
+sudo systemctl reload apache2
+</pre>
+      </div>
+    </div>
+  </div>
+</div>
+<?php render_footer(); ?>
+PHP
+
+# --- 5) Version stamp & perms ----------------------------------------------
+echo "$VER" > "$DOCROOT/.dash-version"
+chown -R www-data:www-data "$DOCROOT"
+
+# Ensure www-data can read Asterisk logs (best effort)
+if getent group asterisk >/dev/null 2>&1; then
+  usermod -aG asterisk www-data || true
+  chgrp -R asterisk /var/log/asterisk 2>/dev/null || true
+  chmod -R g+r /var/log/asterisk 2>/dev/null || true
+fi
+
+# --- 6) Sudo helper for restart/reboot buttons -----------------------------
+cat >/usr/local/sbin/asl-dash-sudo-setup <<'BASH'
+#!/usr/bin/env bash
+set -euo pipefail
+SUDOERS_FILE="/etc/sudoers.d/asl-dash"
+SYSTEMCTL_BIN="$(command -v systemctl || echo /bin/systemctl)"
+SERVICE_BIN="$(command -v service || echo /usr/sbin/service)"
+REBOOT_BIN="$(command -v reboot || echo /sbin/reboot)"
+ENTRY="# ASL dashboard: allow web (www-data) to restart Asterisk and reboot
+www-data ALL=(root) NOPASSWD: \
+/bin/systemctl restart asterisk, \
+/usr/bin/systemctl restart asterisk, \
+${SYSTEMCTL_BIN} restart asterisk, \
+/usr/sbin/service asterisk restart, \
+/usr/bin/service asterisk restart, \
+${SERVICE_BIN} asterisk restart, \
+/sbin/reboot, /usr/sbin/reboot, /bin/reboot, ${REBOOT_BIN}
+"
+echo "Writing $SUDOERS_FILE ..."
+printf "%s\n" "$ENTRY" | EDITOR=tee visudo -f "$SUDOERS_FILE" >/dev/null
+chmod 440 "$SUDOERS_FILE"
+visudo -cf "$SUDOERS_FILE" >/dev/null && echo "OK: sudoers validated."
+BASH
+chmod +x /usr/local/sbin/asl-dash-sudo-setup
+/usr/local/sbin/asl-dash-sudo-setup || true
+
+# --- 7) Restart Apache ------------------------------------------------------
+systemctl restart apache2 || service apache2 restart || true
+
+# --- 8) Show IPs & open URL ------------------------------------------------
+PRIV_IPS="$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ')"
+[ -z "$PRIV_IPS" ] && PRIV_IPS="$(hostname -I 2>/dev/null | tr '\n' ' ')"
+PUB_IP="$(dig +short myip.opendns.com @resolver1.opendns.com || true)"
+[ -z "$PUB_IP" ] && PUB_IP="$(curl -s https://api.ipify.org || true)"
+[ -z "$PUB_IP" ] && PUB_IP="$(wget -qO- https://api.ipify.org || true)"
+
+echo "------------------------------------------------------------------"
+echo "ASL Dashboard installed (v$VER)."
+echo "Private IP(s): ${PRIV_IPS:-unknown}"
+echo "Public IP: ${PUB_IP:-unknown}"
+echo "Admin URL (set password first time):  http://$(hostname -I | awk '{print $1}')/admin.php"
+echo "------------------------------------------------------------------"
+
+# --- 9) Optional SSL prompt -------------------------------------------------
+read -r -p "Set up Let's Encrypt SSL now (requires a domain pointed here)? [y/N]: " SSL_YN || true
+if [[ "${SSL_YN:-N}" =~ ^[Yy]$ ]]; then
+  read -r -p "Enter your domain (FQDN), e.g. node.example.com: " SSL_DOMAIN
+  read -r -p "Admin email for Let’s Encrypt notices: " SSL_EMAIL
+  if [ -n "${SSL_DOMAIN:-}" ] && [ -n "${SSL_EMAIL:-}" ]; then
+    apt-get install -y certbot python3-certbot-apache || true
+    if certbot --apache -d "$SSL_DOMAIN" -m "$SSL_EMAIL" --agree-tos --redirect -n; then
+      echo "HTTPS enabled: https://$SSL_DOMAIN/admin.php"
+    else
+      echo "Certbot failed. You can re-run later."
+    fi
+  else
+    echo "Domain or email missing; skipping SSL."
+  fi
+else
+  echo "Skipping SSL for now. You can use the Admin → Config tab for commands later."
+fi
+INSTALL
